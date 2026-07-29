@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+#
+# codex-multi — Codex CLI を「デスクトップアプリとは別アカウント」で複数併用するためのツール
+#
+# ■ 何を解決するのか
+#   Codex は CLI / デスクトップアプリ / IDE 拡張のいずれも $CODEX_HOME(既定 ~/.codex) の
+#   auth.json を共有する。デスクトップアプリは内部で `codex app-server` を起動し同じ
+#   ~/.codex を読むため、どこか 1 箇所でログインし直すと全部つられて切り替わる。
+#   認証を分ける唯一の安定した方法は CODEX_HOME を別ディレクトリにすること。
+#   GUI アプリはシェルの環境変数を継承しないので、CLI 側だけを専用コマンドに逃がせば
+#   デスクトップは ~/.codex のアカウントのまま残る。
+#
+# ■ インストール（コマンド 1 つ）
+#   curl -fsSL https://raw.githubusercontent.com/nynynakazawa/codex-multi/main/codex-multi \
+#     -o /tmp/codex-multi && bash /tmp/codex-multi add codexb
+#
+# ■ 使い方
+#   codex-multi all                登録済みコマンドとログイン状態の一覧
+#   codex-multi add codexc         2 つ目、3 つ目…と好きな名前で追加できる
+#   codex-multi delete codexb      コマンドと専用ホームを綺麗に撤去
+#   codexb                         そのアカウントで Codex を起動（引数は codex に透過）
+#
+# ■ 配布について
+#   このファイル 1 つで完結する。どこかに置いて `bash codex-multi add <名前>` を実行すれば、
+#   自分自身を ~/bin にコピーし、PATH をシェル設定に追記し、反映まで済ませる。
+#   対応シェル: zsh / bash（macOS・Linux）
+#
+# https://github.com/nynynakazawa/codex-multi
+# MIT License
+
+set -euo pipefail
+
+# ---------------------------------------------------------------- 設定値
+
+CORE_NAME="codex-multi"
+MAIN_HOME="${HOME}/.codex"                                  # デスクトップ / IDE が使う既定ホーム
+ROOT="${CODEX_MULTI_ROOT:-${HOME}/.codex-homes}"            # 追加アカウントのホーム置き場
+BIN_DIR="${CODEX_MULTI_BIN:-${HOME}/bin}"                   # コマンドの設置先
+CORE_PATH="${BIN_DIR}/${CORE_NAME}"
+
+# 追加アカウントでも共有したい設定。symlink なので片方を編集すれば両方に効く。
+# WHY: これらは「アカウントの持ち物」ではなく「使う人の持ち物」なので共有してよい。
+#      逆に plugins/ sqlite/ sessions/ は実行時の状態なので共有しない。
+SHARED_LINKS="AGENTS.md skills rules prompts"
+
+# PATH 追記をあとから正確に取り消せるようにマーカーで囲む
+MARK_BEGIN="# >>> codex-multi PATH >>>"
+MARK_END="# <<< codex-multi PATH <<<"
+
+RESERVED_NAMES="codex ${CORE_NAME}"
+
+# ---------------------------------------------------------------- 表示
+
+if [ -t 1 ]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RESET=$'\033[0m'
+else
+  BOLD=""; DIM=""; RED=""; GREEN=""; YELLOW=""; RESET=""
+fi
+info() { printf '%s\n' "${BOLD}==>${RESET} $*"; }
+ok()   { printf '%s\n' "${GREEN}OK${RESET} $*"; }
+warn() { printf '%s\n' "${YELLOW}警告:${RESET} $*" >&2; }
+die()  { printf '%s\n' "${RED}エラー:${RESET} $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- 共通ユーティリティ
+
+# macOS(BSD stat) と Linux(GNU stat) の差を吸収する
+file_mtime() {
+  [ -e "$1" ] || { printf 'none\n'; return 0; }
+  stat -f '%m' "$1" 2>/dev/null || stat -c '%Y' "$1" 2>/dev/null || printf 'unknown\n'
+}
+
+abspath() {
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -q "$1" 2>/dev/null || printf '%s\n' "${1%/}"
+  else
+    printf '%s\n' "${1%/}"
+  fi
+}
+
+home_of() { printf '%s\n' "${ROOT}/$1"; }
+
+path_contains() {
+  case ":${PATH}:" in *":$1:"*) return 0 ;; *) return 1 ;; esac
+}
+
+confirm() {
+  [ "${ASSUME_YES:-0}" = "1" ] && return 0
+  [ -t 0 ] || die "対話端末ではありません。確認を省略するには --yes を付けてください。"
+  printf '%s' "${BOLD}$1${RESET} [y/N]: "
+  local ans; read -r ans
+  case "$ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+preflight() {
+  command -v codex >/dev/null 2>&1 || die "codex が PATH にありません。先に Codex CLI を入れてください。"
+
+  # WHY: これらがあると codex は auth.json を無視して環境変数の認証を使うため、
+  #      専用ホームでログインしても効かない。症状が分かりにくいので先に警告する。
+  local v val
+  for v in OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN; do
+    eval "val=\${$v:-}"
+    if [ -n "$val" ]; then
+      warn "$v が設定されています。codex は auth.json より環境変数の認証を優先するため、"
+      warn "  追加アカウントのログインが無視されます。'unset $v' してから使ってください。"
+    fi
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------- 一覧
+
+registered_names() {
+  [ -d "$ROOT" ] || return 0
+  local d
+  for d in "$ROOT"/*/; do
+    [ -d "$d" ] || continue
+    basename "$d"
+  done
+  return 0
+}
+
+status_of_home() {
+  # WHY: codex は CODEX_HOME が存在しないとエラーを吐くので、先に自前で弾く
+  [ -d "$1" ] || { printf '%s\n' "未セットアップ"; return 0; }
+  CODEX_HOME="$1" codex login status 2>&1 | head -1 || true
+}
+
+print_all() {
+  local found=0 name home mark
+  printf '\n  %s\n' "${BOLD}Codex アカウントの割り当て${RESET}"
+  printf '  %s\n' "${DIM}--------------------------------------------------------------${RESET}"
+  printf '  %s\n' "${BOLD}デスクトップアプリ / IDE 拡張 / 素の codex${RESET}"
+  printf '    %s\n' "${DIM}${MAIN_HOME}${RESET}"
+  printf '    %s\n' "$(status_of_home "$MAIN_HOME")"
+
+  for name in $(registered_names); do
+    found=1
+    home="$(home_of "$name")"
+    if [ -e "${BIN_DIR}/${name}" ]; then mark=""; else mark=" ${RED}(コマンド未設置)${RESET}"; fi
+    printf '\n  %s\n' "${BOLD}${name}${RESET}${mark}"
+    printf '    %s\n' "${DIM}${home}${RESET}"
+    printf '    %s\n' "$(status_of_home "$home")"
+  done
+  if [ "$found" = "0" ]; then
+    printf '\n  %s\n' "${DIM}追加アカウントはまだありません（${CORE_NAME} add <名前> で作成）${RESET}"
+  fi
+  printf '\n'
+  return 0
+}
+
+# ---------------------------------------------------------------- PATH の面倒を見る
+
+rc_file() {
+  local sh; sh="$(basename "${SHELL:-/bin/zsh}")"
+  case "$sh" in
+    zsh)  printf '%s\n' "${HOME}/.zshrc" ;;
+    bash) if [ "$(uname -s)" = "Darwin" ] && [ -f "${HOME}/.bash_profile" ]; then
+            printf '%s\n' "${HOME}/.bash_profile"
+          else
+            printf '%s\n' "${HOME}/.bashrc"
+          fi ;;
+    *)    printf '%s\n' "" ;;
+  esac
+}
+
+rc_has_block() { [ -f "$1" ] && grep -qF "$MARK_BEGIN" "$1"; }
+
+ensure_path_entry() {
+  local rc; rc="$(rc_file)"
+
+  # 既に PATH に入っているなら何もしない
+  if path_contains "$BIN_DIR"; then return 0; fi
+
+  if [ -z "$rc" ]; then
+    warn "対応していないシェル (${SHELL:-不明}) です。以下を手動で設定してください:"
+    warn "  export PATH=\"${BIN_DIR}:\$PATH\""
+    return 0
+  fi
+  if rc_has_block "$rc"; then return 0; fi
+
+  {
+    printf '\n%s\n' "$MARK_BEGIN"
+    printf '%s\n' "export PATH=\"${BIN_DIR}:\$PATH\"  # ${CORE_NAME} が追記（delete で除去）"
+    printf '%s\n' "$MARK_END"
+  } >> "$rc"
+  info "PATH を追記: ${rc}"
+  return 0
+}
+
+remove_path_entry() {
+  local rc tmp; rc="$(rc_file)"
+  if [ -z "$rc" ] || [ ! -f "$rc" ]; then return 0; fi
+  if ! rc_has_block "$rc"; then return 0; fi
+  tmp="$(mktemp)"
+  # マーカー行を含むブロックだけを落とす
+  awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
+    $0 == b { skip = 1 }
+    skip != 1 { print }
+    $0 == e { skip = 0 }
+  ' "$rc" > "$tmp"
+  cat "$tmp" > "$rc"
+  rm -f "$tmp"
+  info "PATH の追記を除去: ${rc}"
+  return 0
+}
+
+# このファイル自身を BIN_DIR に設置する（配布されたファイルから実行された場合）
+install_core() {
+  local src; src="$(abspath "${BASH_SOURCE[0]}")"
+  mkdir -p "$BIN_DIR"
+  if [ "$src" != "$(abspath "$CORE_PATH")" ]; then
+    cp "$src" "$CORE_PATH"
+    chmod 755 "$CORE_PATH"
+    info "本体を設置: ${CORE_PATH}"
+  fi
+  return 0
+}
+
+# PATH 反映。子プロセスから親シェルは変えられないので、新しいログインシェルに置き換える。
+refresh_shell() {
+  local name="$1"
+  hash -r 2>/dev/null || true
+  if command -v "$name" >/dev/null 2>&1; then return 0; fi
+  if [ "${NO_EXEC:-0}" = "1" ] || [ ! -t 0 ]; then
+    warn "PATH を反映するには新しいターミナルを開くか、次を実行してください: exec ${SHELL:-zsh} -l"
+    return 0
+  fi
+  info "PATH を反映するため新しいシェルを起動します（${BOLD}exit${RESET} で元のシェルに戻れます）"
+  exec "${SHELL:-/bin/zsh}" -l
+}
+
+# ---------------------------------------------------------------- 追加
+
+validate_name() {
+  local name="$1" r
+  [ -n "$name" ] || die "コマンド名を指定してください。例: ${CORE_NAME} add codexb"
+  case "$name" in
+    *[!A-Za-z0-9_.-]*) die "コマンド名に使えない文字が含まれています: ${name}" ;;
+    -*)                die "コマンド名をハイフンで始めることはできません: ${name}" ;;
+  esac
+  for r in $RESERVED_NAMES; do
+    if [ "$name" = "$r" ]; then
+      die "'${name}' は予約語です。別の名前にしてください（例: codexb, codexc）。"
+    fi
+  done
+  return 0
+}
+
+is_our_wrapper() {
+  [ -L "$1" ] || return 1
+  [ "$(abspath "$1")" = "$(abspath "$CORE_PATH")" ]
+}
+
+setup_home() {
+  local home="$1" name src dst
+  for name in $SHARED_LINKS; do
+    src="${MAIN_HOME}/${name}"; dst="${home}/${name}"
+    [ -e "$src" ] || continue
+    if [ -e "$dst" ] || [ -L "$dst" ]; then continue; fi
+    ln -s "$src" "$dst"
+    info "共有リンク: ${name} ${DIM}-> ${src}${RESET}"
+  done
+
+  # WHY: config.toml は [projects."…"] の承認履歴などアカウント固有の状態が育つ。
+  #      symlink にすると片方で承認したディレクトリがもう片方でも承認済みになるため、
+  #      初回だけコピーして以後は独立させる。
+  if [ ! -f "${home}/config.toml" ] && [ -f "${MAIN_HOME}/config.toml" ]; then
+    cp "${MAIN_HOME}/config.toml" "${home}/config.toml"
+    chmod 600 "${home}/config.toml"
+    info "config.toml をコピー（以後このアカウント側で独立して育ちます）"
+  fi
+  return 0
+}
+
+do_login() {
+  local home="$1"; shift
+  local before after
+  # WHY: 「デスクトップを壊していない」を主張ではなく実測で示す
+  before="$(file_mtime "${MAIN_HOME}/auth.json")"
+
+  info "ブラウザが開きます。${BOLD}このコマンド用のアカウント${RESET}でサインインしてください。"
+  info "${DIM}書き込み先: ${home}/auth.json（デスクトップの認証は触りません）${RESET}"
+  CODEX_HOME="$home" codex login ${1+"$@"}
+
+  after="$(file_mtime "${MAIN_HOME}/auth.json")"
+  if [ "$before" != "$after" ]; then
+    warn "デスクトップ側の ${MAIN_HOME}/auth.json が更新されました。想定外です。"
+    warn "  デスクトップアプリのログイン状態を確認してください。"
+  else
+    ok "デスクトップ側の認証は変更されていません。"
+  fi
+  return 0
+}
+
+ensure_home() {
+  local home="$1"
+  if [ ! -d "$home" ]; then
+    mkdir -p "$home"
+    chmod 700 "$home"
+    info "専用ホームを作成: ${home}"
+  fi
+  setup_home "$home"
+}
+
+cmd_add() {
+  local name="${1:-}" home existing
+  validate_name "$name"
+  preflight
+
+  # 依頼どおり、まず現状を見せる
+  print_all
+
+  home="$(home_of "$name")"
+
+  # --- 名前の衝突チェック ---------------------------------------------
+  existing="$(command -v "$name" 2>/dev/null || true)"
+  if [ -n "$existing" ]; then
+    if is_our_wrapper "$existing"; then
+      die "'${name}' は既に ${CORE_NAME} で作成済みです（${existing}）。
+     作り直すなら先に ${BOLD}${CORE_NAME} delete ${name}${RESET} を実行してください。"
+    fi
+    die "コマンド名 '${name}' は既に使われています: ${existing}
+     別の名前を指定してください（例: codexc, codexd）。"
+  fi
+  if [ -e "${BIN_DIR}/${name}" ]; then
+    die "${BIN_DIR}/${name} が既に存在します。別の名前を指定してください。"
+  fi
+  if [ -d "$home" ]; then
+    die "ホーム ${home} が既に存在します。
+     残骸なら ${CORE_NAME} delete ${name} で撤去するか、別の名前を指定してください。"
+  fi
+
+  # --- 設置 -----------------------------------------------------------
+  install_core
+  ln -s "$CORE_PATH" "${BIN_DIR}/${name}"
+  info "コマンドを作成: ${BIN_DIR}/${name}"
+  ensure_home "$home"
+  ensure_path_entry
+
+  # --- ログイン -------------------------------------------------------
+  if [ "${NO_LOGIN:-0}" != "1" ]; then
+    do_login "$home" ${DEVICE_AUTH:+--device-auth}
+  fi
+
+  printf '\n'
+  ok "'${name}' の準備ができました。"
+  printf '   %s\n' "使い方: ${BOLD}${name}${RESET} / ${BOLD}${name} exec \"…\"${RESET}"
+  printf '   %s\n' "管理  : ${BOLD}${CORE_NAME} all${RESET} / ${BOLD}${CORE_NAME} delete ${name}${RESET}"
+  refresh_shell "$name"
+}
+
+# ---------------------------------------------------------------- 削除
+
+cmd_delete() {
+  local name="${1:-}" home link
+  [ -n "$name" ] || die "削除するコマンド名を指定してください。例: ${CORE_NAME} delete codexb"
+  home="$(home_of "$name")"
+  link="${BIN_DIR}/${name}"
+
+  if [ ! -e "$link" ] && [ ! -d "$home" ]; then
+    die "'${name}' は登録されていません。${CORE_NAME} all で確認してください。"
+  fi
+
+  printf '\n  %s\n' "${BOLD}以下を削除します${RESET}"
+  [ -e "$link" ] && printf '    - コマンド      %s\n' "$link" || true
+  [ -d "$home" ] && printf '    - 専用ホーム    %s %s\n' "$home" "${DIM}(認証・履歴・設定を含む)${RESET}" || true
+  printf '    - %s\n' "このアカウントのログインセッション"
+  printf '\n  %s\n\n' "${DIM}デスクトップアプリ (${MAIN_HOME}) には一切触れません。${RESET}"
+
+  if ! confirm "本当に削除しますか?"; then
+    info "中止しました。"
+    return 0
+  fi
+
+  # WHY: ファイルを消すだけだとサーバー側にセッションが残る。先に正規のログアウトを通す。
+  if [ -d "$home" ]; then
+    CODEX_HOME="$home" codex logout >/dev/null 2>&1 || true
+    info "ログアウトしました。"
+  fi
+
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    rm -f "$link"
+    info "コマンドを削除: ${link}"
+  fi
+
+  if [ -d "$home" ]; then
+    # 安全確認: 消してよいのは ROOT 配下だけ
+    case "$(abspath "$home")" in
+      "$(abspath "$ROOT")"/*) rm -rf "$home"; info "専用ホームを削除: ${home}" ;;
+      *) die "想定外のパスのため削除を中止しました: ${home}" ;;
+    esac
+  fi
+
+  # --- 残りが無ければ周辺も片付ける -----------------------------------
+  if [ -z "$(registered_names)" ]; then
+    info "追加アカウントが無くなったため、周辺も片付けます。"
+    rmdir "$ROOT" 2>/dev/null || true
+    remove_path_entry
+    if [ -f "$CORE_PATH" ]; then
+      rm -f "$CORE_PATH"
+      info "本体を削除: ${CORE_PATH}"
+    fi
+    ok "完全に撤去しました。デスクトップアプリの認証はそのままです。"
+    printf '   %s\n' "${DIM}PATH の変更を今のシェルに反映するには: exec ${SHELL:-zsh} -l${RESET}"
+  else
+    ok "'${name}' を削除しました。"
+    print_all
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- その他の管理コマンド
+
+require_registered() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "コマンド名を指定してください。${CORE_NAME} all で一覧を確認できます。"
+  [ -d "$(home_of "$name")" ] || die "'${name}' は登録されていません。${CORE_NAME} all で確認してください。"
+  return 0
+}
+
+cmd_login() {
+  local name="${1:-}"
+  require_registered "$name"
+  ensure_home "$(home_of "$name")"
+  do_login "$(home_of "$name")" ${DEVICE_AUTH:+--device-auth}
+}
+
+cmd_logout() {
+  local name="${1:-}"
+  require_registered "$name"
+  CODEX_HOME="$(home_of "$name")" codex logout
+  ok "'${name}' だけログアウトしました。デスクトップは無傷です。"
+}
+
+cmd_which() {
+  local name="${1:-}"
+  require_registered "$name"
+  printf '%s\n' "$(home_of "$name")"
+}
+
+# ---------------------------------------------------------------- ヘルプ
+
+usage() {
+  cat <<EOF
+${BOLD}${CORE_NAME}${RESET} — Codex CLI をデスクトップアプリと別アカウントで複数併用する
+
+${BOLD}管理コマンド${RESET}
+  ${BOLD}${CORE_NAME} all${RESET}                 登録済みコマンドとログイン状態の一覧
+  ${BOLD}${CORE_NAME} add <名前>${RESET}          アカウント用コマンドを作成しブラウザ認証を起動
+                                 例: add codexb / add codexc / add codexd
+  ${BOLD}${CORE_NAME} delete <名前>${RESET}       コマンド・専用ホーム・PATH 追記を撤去
+  ${BOLD}${CORE_NAME} login <名前>${RESET}        そのアカウントでログインし直す
+  ${BOLD}${CORE_NAME} logout <名前>${RESET}       そのアカウントだけログアウト
+  ${BOLD}${CORE_NAME} which <名前>${RESET}        そのアカウントの CODEX_HOME を表示
+  ${BOLD}${CORE_NAME} help${RESET}                このヘルプ
+
+${BOLD}オプション${RESET}（管理コマンドに付けられる。位置は任意）
+  ${BOLD}--yes${RESET}        delete の確認プロンプトを省略する
+  ${BOLD}--no-login${RESET}   add でブラウザ認証を行わない（あとで login で認証する）
+  ${BOLD}--device${RESET}     ブラウザを開かずワンタイムコードで認証する（SSH 先など）
+  ${BOLD}--no-exec${RESET}    add の最後にシェルを起動し直さない
+
+${BOLD}作成したコマンド${RESET}（例: codexb）
+  ${BOLD}codexb${RESET}                 そのアカウントで Codex を起動
+  ${BOLD}codexb exec "…"${RESET}        引数はすべて codex にそのまま渡る
+  ${BOLD}codexb resume --last${RESET}   codex のサブコマンド・オプションは全部使える
+  ${DIM}管理操作は持たない。追加・削除・一覧は ${CORE_NAME} 側で行う。${RESET}
+
+${BOLD}環境変数${RESET}
+  ${BOLD}CODEX_MULTI_BIN${RESET}    コマンドの設置先        (既定 ~/bin)
+  ${BOLD}CODEX_MULTI_ROOT${RESET}   専用ホームの置き場所    (既定 ~/.codex-homes)
+
+${BOLD}仕組み${RESET}
+  各コマンドは CODEX_HOME=~/.codex-homes/<名前> を差し替えて codex を exec するだけ。
+  デスクトップアプリと IDE 拡張は既定の ~/.codex を使い続けるため影響を受けない。
+  AGENTS.md / skills / rules は symlink で共有し、config.toml は初回コピーで独立させる。
+EOF
+}
+
+# ---------------------------------------------------------------- 入口
+
+# 共通オプションを先に抜き取る（位置に依存させない）
+ASSUME_YES=0; NO_LOGIN=0; NO_EXEC=0; DEVICE_AUTH=""
+NEW_ARGS=()
+for a in ${1+"$@"}; do
+  case "$a" in
+    --yes|-y)   ASSUME_YES=1 ;;
+    --no-login) NO_LOGIN=1 ;;
+    --no-exec)  NO_EXEC=1 ;;
+    --device)   DEVICE_AUTH=1 ;;
+    *)          NEW_ARGS[${#NEW_ARGS[@]}]="$a" ;;
+  esac
+done
+
+SELF="$(basename "$0")"
+
+if [ "$SELF" = "$CORE_NAME" ]; then
+  # ---------------- 管理コマンドとして呼ばれた ----------------
+  set -- ${NEW_ARGS[@]+"${NEW_ARGS[@]}"}
+  case "${1:-}" in
+    all|list|ls)      preflight; print_all ;;
+    add)              shift; cmd_add "${1:-}" ;;
+    delete|remove|rm) shift; preflight; cmd_delete "${1:-}" ;;
+    login)            shift; preflight; cmd_login "${1:-}" ;;
+    logout)           shift; preflight; cmd_logout "${1:-}" ;;
+    which)            shift; cmd_which "${1:-}" ;;
+    help|-h|--help|"") usage ;;
+    *) die "不明なコマンド: $1
+     使えるのは all / add / delete / login / logout / which / help です（${CORE_NAME} help）。" ;;
+  esac
+  exit 0
+fi
+
+# ---------------- 生成されたラッパーとして呼ばれた ----------------
+# WHY: ここでは独自オプションを一切解釈しない。引数は丸ごと codex に渡す。
+#      管理操作を codex-multi 側に寄せることで、codex 本体のオプションと衝突しない。
+HOME_DIR="$(home_of "$SELF")"
+
+preflight
+ensure_home "$HOME_DIR" >/dev/null
+case "$(status_of_home "$HOME_DIR")" in
+  *"Not logged in"*) do_login "$HOME_DIR" ;;
+esac
+
+exec env CODEX_HOME="$HOME_DIR" codex ${1+"$@"}
