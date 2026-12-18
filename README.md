@@ -18,7 +18,7 @@ Codex は CLI・デスクトップアプリ・IDE 拡張がすべて `~/.codex/a
 curl -fsSL https://raw.githubusercontent.com/nynynakazawa/codex-multi/main/codex-multi -o /tmp/codex-multi && bash /tmp/codex-multi add codexb
 ```
 
-ダウンロードから PATH 設定、ブラウザ認証までこの 1 コマンドで完了します。認証画面では、今使っているのとは別のアカウントでサインインしてください。
+ダウンロードから PATH 設定、認証までこの 1 コマンドで完了します。認証画面では、今使っているのとは別のアカウントでサインインしてください。ログインは既定で長持ちする設定になります（[認証](#認証)）。
 
 ## 使い方
 
@@ -60,6 +60,22 @@ wait
 同じファイルや同じ作業ツリーを触るタスクは直列にする。
 ```
 
+## 認証
+
+ログインが切れにくいように、既定で次のように設定します。
+
+- **認証をファイルに保存する。** 各アカウントの `config.toml` に `cli_auth_credentials_store = "file"` を入れ、認証を `~/.codex-homes/<名前>/auth.json`（権限 600）に置きます。Keychain を使わないので、SSH や launchd、cron からでも読めます。Codex は使うたびにトークンを自動で更新し、その結果もこのファイルに書き戻します。
+- **SSH 先ではワンタイムコードで認証する。** ブラウザを開けない環境（SSH 接続中や、画面の無い Linux）では、自動で `codex login --device-auth` を使います。事前に ChatGPT の設定（セキュリティ）でデバイスコードでのログインを有効にしてください。
+
+ChatGPT のサインイン（Plus / Pro）には、期限を決めて発行する長期トークンがありません。Codex が使うたびに更新するので、定期的に使っていればログインは続きます。
+
+ChatGPT Business / Enterprise では、ワークスペース管理者が発行する Codex のアクセストークンを使えます。期限は発行時に決めた期間で、その間は更新なしで動きます。`--access-token` を付けると、貼り付けたトークン（または標準入力）で認証します。
+
+```bash
+codex-multi add codexb --access-token
+printenv CODEX_ACCESS_TOKEN | codex-multi login codexb --access-token
+```
+
 ## コマンド
 
 ### 管理コマンド
@@ -67,7 +83,7 @@ wait
 | コマンド | 説明 |
 |---|---|
 | `codex-multi all` | 登録済みコマンドとログイン状態の一覧 |
-| `codex-multi add <名前>` | コマンドを作成し、ブラウザ認証を実行 |
+| `codex-multi add <名前>` | コマンドを作成し、認証を実行（SSH 先ではワンタイムコード） |
 | `codex-multi delete <名前>` | コマンド・専用ホーム・PATH 追記を撤去 |
 | `codex-multi login <名前>` | ログインし直す |
 | `codex-multi logout <名前>` | そのアカウントだけログアウト |
@@ -84,7 +100,8 @@ wait
 |---|---|
 | `--yes` / `-y` | `delete` の確認プロンプトを省略 |
 | `--no-login` | `add` で認証をスキップ（あとで `login` する） |
-| `--device` | ブラウザを開かずワンタイムコードで認証（SSH 先など） |
+| `--device` | ブラウザを開かずワンタイムコードで認証（SSH 先では自動で有効） |
+| `--access-token` | Codex のアクセストークン（Business / Enterprise）で認証 |
 | `--no-exec` | `add` の最後にシェルを起動し直さない |
 
 ### 環境変数
