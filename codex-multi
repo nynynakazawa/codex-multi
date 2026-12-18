@@ -293,15 +293,26 @@ setup_home() {
 #      最初のテーブルより前（ファイルの先頭）に置く必要がある。
 ensure_file_store() {
   local cfg="$1/config.toml" cur tmp
-  [ -f "$cfg" ] || : > "$cfg"
-  cur="$(sed -n 's/^[[:space:]]*cli_auth_credentials_store[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" | head -1)"
+  # WHY: config.toml がデスクトップ側への symlink だと、書き込みが既定の ~/.codex まで届く。
+  #      共有している設定には触らない。
+  if [ -L "$cfg" ]; then
+    [ "${2:-}" = "quiet" ] || warn "$cfg は symlink なので変更しません。"
+    return 0
+  fi
+  [ -f "$cfg" ] || { : > "$cfg"; chmod 600 "$cfg"; }
+  # トップレベル（最初の [テーブル] より前）だけを見る。値は " でも ' でもよい。
+  cur="$(awk '/^[[:space:]]*\[/ { exit }
+              /^[[:space:]]*cli_auth_credentials_store[[:space:]]*=/ {
+                sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, "");
+                gsub(/["\047]/, ""); print; exit }' "$cfg")"
   case "$cur" in
     file) return 0 ;;
-    "")   tmp="$(mktemp)"
+    "")   # 同じディレクトリに書いてから置き換える（途中で止まっても壊れた TOML を残さない）
+          tmp="$(mktemp "$1/.config.toml.XXXXXX")"
           { printf '%s\n' 'cli_auth_credentials_store = "file"  # codex-multi: SSH や launchd でもログインを保つ'
             cat "$cfg"; } > "$tmp"
-          cat "$tmp" > "$cfg"; rm -f "$tmp"
-          chmod 600 "$cfg" ;;
+          chmod 600 "$tmp"
+          mv -f "$tmp" "$cfg" ;;
     *)    [ "${2:-}" = "quiet" ] && return 0
           warn "$cfg の cli_auth_credentials_store が \"$cur\" です。SSH や launchd から使うなら \"file\" にしてください。" ;;
   esac
