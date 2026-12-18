@@ -282,7 +282,37 @@ setup_home() {
     chmod 600 "${home}/config.toml"
     info "config.toml をコピー（以後このアカウント側で独立して育ちます）"
   fi
+  ensure_file_store "$home" quiet
   return 0
+}
+
+# 認証をファイル（<ホーム>/auth.json）に保存させる。
+# WHY: Keychain に入ると、SSH や launchd からはロックされていて読めず、更新した
+#      トークンも書き戻せない。ファイルなら codex が使うたびに自動で更新し続けるので、
+#      どこから呼んでもログインが長持ちする。設定はトップレベルのキーなので、
+#      最初のテーブルより前（ファイルの先頭）に置く必要がある。
+ensure_file_store() {
+  local cfg="$1/config.toml" cur tmp
+  [ -f "$cfg" ] || : > "$cfg"
+  cur="$(sed -n 's/^[[:space:]]*cli_auth_credentials_store[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" | head -1)"
+  case "$cur" in
+    file) return 0 ;;
+    "")   tmp="$(mktemp)"
+          { printf '%s\n' 'cli_auth_credentials_store = "file"  # codex-multi: SSH や launchd でもログインを保つ'
+            cat "$cfg"; } > "$tmp"
+          cat "$tmp" > "$cfg"; rm -f "$tmp"
+          chmod 600 "$cfg" ;;
+    *)    [ "${2:-}" = "quiet" ] && return 0
+          warn "$cfg の cli_auth_credentials_store が \"$cur\" です。SSH や launchd から使うなら \"file\" にしてください。" ;;
+  esac
+  return 0
+}
+
+# SSH 先などブラウザを開けない環境か
+is_headless() {
+  [ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ] && return 0
+  [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && return 0
+  return 1
 }
 
 do_login() {
@@ -291,9 +321,24 @@ do_login() {
   # WHY: 「デスクトップを壊していない」を主張ではなく実測で示す
   before="$(file_mtime "${MAIN_HOME}/auth.json")"
 
-  info "ブラウザが開きます。${BOLD}このコマンド用のアカウント${RESET}でサインインしてください。"
-  info "${DIM}書き込み先: ${home}/auth.json（デスクトップの認証は触りません）${RESET}"
-  CODEX_HOME="$home" codex login ${1+"$@"}
+  ensure_file_store "$home"
+  if [ -n "${ACCESS_TOKEN:-}" ]; then
+    login_with_access_token "$home"
+  else
+    if [ -z "${DEVICE_AUTH:-}" ] && is_headless; then
+      info "SSH 先などブラウザを開けない環境なので、ワンタイムコードで認証します（--device と同じ）。"
+      DEVICE_AUTH=1
+    fi
+    if [ -n "${DEVICE_AUTH:-}" ]; then
+      info "表示される URL を手元のブラウザで開き、${BOLD}このコマンド用のアカウント${RESET}でコードを入力してください。"
+      info "${DIM}事前に ChatGPT の設定（セキュリティ）でデバイスコードでのログインを有効にしておく必要があります。${RESET}"
+      set -- --device-auth ${1+"$@"}
+    else
+      info "ブラウザが開きます。${BOLD}このコマンド用のアカウント${RESET}でサインインしてください。"
+    fi
+    info "${DIM}書き込み先: ${home}/auth.json（デスクトップの認証は触りません。使うたびに自動で更新されます）${RESET}"
+    ( unset CODEX_ACCESS_TOKEN; CODEX_HOME="$home" codex login ${1+"$@"} )
+  fi
 
   after="$(file_mtime "${MAIN_HOME}/auth.json")"
   if [ "$before" != "$after" ]; then
@@ -303,6 +348,24 @@ do_login() {
     ok "デスクトップ側の認証は変更されていません。"
   fi
   return 0
+}
+
+# Codex のアクセストークン（ChatGPT Business / Enterprise のワークスペース管理者が発行）で認証する。
+# WHY: ブラウザのログインと違い、有効期限は発行時に決めた期間（最長は管理者の設定次第）で、
+#      その間は更新なしで使える。Plus / Pro の個人アカウントでは発行できない。
+login_with_access_token() {
+  local home="$1" token
+  if [ -t 0 ]; then
+    printf '%s' "${BOLD}Codex のアクセストークンを貼り付けて Enter${RESET}（画面には出ません）: "
+    IFS= read -rs token; printf '\n'
+  else
+    IFS= read -r token || true
+  fi
+  token="$(printf '%s' "$token" | tr -d '[:space:]')"
+  [ -n "$token" ] || die "アクセストークンが空です。"
+  printf '%s' "$token" | ( unset CODEX_ACCESS_TOKEN; CODEX_HOME="$home" codex login --with-access-token ) \
+    || die "codex login --with-access-token が失敗しました。"
+  ok "アクセストークンで認証しました（期限は発行時に決めた期間です）。"
 }
 
 ensure_home() {
@@ -352,7 +415,7 @@ cmd_add() {
 
   # --- ログイン -------------------------------------------------------
   if [ "${NO_LOGIN:-0}" != "1" ]; then
-    do_login "$home" ${DEVICE_AUTH:+--device-auth}
+    do_login "$home"
   fi
 
   printf '\n'
@@ -436,7 +499,7 @@ cmd_login() {
   local name="${1:-}"
   require_registered "$name"
   ensure_home "$(home_of "$name")"
-  do_login "$(home_of "$name")" ${DEVICE_AUTH:+--device-auth}
+  do_login "$(home_of "$name")"
 }
 
 cmd_logout() {
@@ -471,7 +534,9 @@ ${BOLD}管理コマンド${RESET}
 ${BOLD}オプション${RESET}（管理コマンドに付けられる。位置は任意）
   ${BOLD}--yes${RESET}        delete の確認プロンプトを省略する
   ${BOLD}--no-login${RESET}   add でブラウザ認証を行わない（あとで login で認証する）
-  ${BOLD}--device${RESET}     ブラウザを開かずワンタイムコードで認証する（SSH 先など）
+  ${BOLD}--device${RESET}     ブラウザを開かずワンタイムコードで認証する（SSH 先では自動で有効）
+  ${BOLD}--access-token${RESET} Codex のアクセストークン（Business / Enterprise）で認証する。
+               トークンは貼り付けるか標準入力で渡す
   ${BOLD}--no-exec${RESET}    add の最後にシェルを起動し直さない
 
 ${BOLD}作成したコマンド${RESET}（例: codexb）
@@ -488,13 +553,15 @@ ${BOLD}仕組み${RESET}
   各コマンドは CODEX_HOME=~/.codex-homes/<名前> を差し替えて codex を exec するだけ。
   デスクトップアプリと IDE 拡張は既定の ~/.codex を使い続けるため影響を受けない。
   AGENTS.md / skills / rules は symlink で共有し、config.toml は初回コピーで独立させる。
+  認証は cli_auth_credentials_store = "file" で <ホーム>/auth.json に置く。Keychain を
+  使わないので SSH や launchd からも読め、codex が使うたびにトークンを自動で更新する。
 EOF
 }
 
 # ---------------------------------------------------------------- 入口
 
 # 共通オプションを先に抜き取る（位置に依存させない）
-ASSUME_YES=0; NO_LOGIN=0; NO_EXEC=0; DEVICE_AUTH=""
+ASSUME_YES=0; NO_LOGIN=0; NO_EXEC=0; DEVICE_AUTH=""; ACCESS_TOKEN=""
 NEW_ARGS=()
 for a in ${1+"$@"}; do
   case "$a" in
@@ -502,6 +569,7 @@ for a in ${1+"$@"}; do
     --no-login) NO_LOGIN=1 ;;
     --no-exec)  NO_EXEC=1 ;;
     --device)   DEVICE_AUTH=1 ;;
+    --access-token) ACCESS_TOKEN=1 ;;
     *)          NEW_ARGS[${#NEW_ARGS[@]}]="$a" ;;
   esac
 done
